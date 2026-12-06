@@ -277,6 +277,224 @@ class TestEndToEndWorkflow(unittest.TestCase):
             self.assertTrue(Path(voucher_out).is_file())
             self.assertTrue(Path(audit_out).is_file())
 
+    def test_publish_entry_guards_stale_revision_double_booking_and_unified_tombstones(self) -> None:
+        """现发布入口验收：晚到旧修订被拦、同船跨泊位双占被拦、流式/应急撤船统一墓碑可核验。"""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = Path(tmp_dir) / "entry_wal.db"
+            httpd = create_http_server(host="127.0.0.1", port=0, db_path=db_path, config_path=self.cfg_path)
+            port = httpd.server_address[1]
+            base_url = f"http://127.0.0.1:{port}"
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                # 第一批：S-A rev5（Q1:B01）与 S-B rev1（Q2:B05），异船
+                batch1 = {
+                    "batch_id": "ENTRY-1",
+                    "events": [
+                        {
+                            "event_id": "EV-A5", "op": "UPSERT", "slot_key": "S-A",
+                            "quay_code": "Q1", "berth_no": "B01", "vessel_imo": "IMO9811001",
+                            "voyage_code": "V-A", "start_ts": "2026-12-04T00:00:00Z",
+                            "end_ts": "2026-12-04T08:00:00Z", "draft_depth_m": 16.0,
+                            "crane_count": 6, "reefer_plugs": 300, "cargo_tags": ["reefer"],
+                            "revision": 5,
+                        },
+                        {
+                            "event_id": "EV-B1", "op": "UPSERT", "slot_key": "S-B",
+                            "quay_code": "Q2", "berth_no": "B05", "vessel_imo": "IMO9811002",
+                            "voyage_code": "V-B", "start_ts": "2026-12-04T00:00:00Z",
+                            "end_ts": "2026-12-04T08:00:00Z", "draft_depth_m": 14.0,
+                            "crane_count": 5, "reefer_plugs": 200, "cargo_tags": ["feeder"],
+                            "revision": 1,
+                        },
+                    ],
+                }
+                st, pub1 = _http_json(base_url, "/api/publish", method="POST", payload=batch1)
+                self.assertEqual(st, 200)
+                self.assertEqual(pub1["epoch"]["slot_count"], 2)  # type: ignore[index]
+
+                # 第二批：晚到旧修订（rev3 顶 rev5）+ 同船跨泊位双占 + 1 条干净新增
+                batch2 = {
+                    "batch_id": "ENTRY-2",
+                    "events": [
+                        {
+                            "event_id": "EV-A3-STALE", "op": "UPSERT", "slot_key": "S-A",
+                            "quay_code": "Q1", "berth_no": "B01", "vessel_imo": "IMO9811001",
+                            "voyage_code": "V-A", "start_ts": "2026-12-04T01:00:00Z",
+                            "end_ts": "2026-12-04T09:00:00Z", "draft_depth_m": 12.0,
+                            "crane_count": 4, "reefer_plugs": 100, "cargo_tags": ["reefer"],
+                            "revision": 3,
+                        },
+                        {
+                            "event_id": "EV-A-DBL", "op": "UPSERT", "slot_key": "S-A-DBL",
+                            "quay_code": "Q3", "berth_no": "B09", "vessel_imo": "IMO9811001",
+                            "voyage_code": "V-A2", "start_ts": "2026-12-04T04:00:00Z",
+                            "end_ts": "2026-12-04T10:00:00Z", "draft_depth_m": 15.0,
+                            "crane_count": 5, "reefer_plugs": 100, "cargo_tags": ["ulcv"],
+                            "revision": 6,
+                        },
+                        {
+                            "event_id": "EV-C1", "op": "UPSERT", "slot_key": "S-C",
+                            "quay_code": "Q3", "berth_no": "B10", "vessel_imo": "IMO9811003",
+                            "voyage_code": "V-C", "start_ts": "2026-12-04T00:00:00Z",
+                            "end_ts": "2026-12-04T06:00:00Z", "draft_depth_m": 13.0,
+                            "crane_count": 4, "reefer_plugs": 100, "cargo_tags": ["ulcv"],
+                            "revision": 1,
+                        },
+                    ],
+                }
+                st, pub2 = _http_json(base_url, "/api/publish", method="POST", payload=batch2)
+                self.assertEqual(st, 200)
+                quarantine = {q["event_id"]: q["code"] for q in pub2["ingest"]["quarantined"]}  # type: ignore[index]
+                self.assertEqual(quarantine["EV-A3-STALE"], "STALE_REVISION")
+                self.assertEqual(quarantine["EV-A-DBL"], "VESSEL_DOUBLE_BOOKED")
+                self.assertEqual(pub2["ingest"]["accepted_upsert_count"], 1)  # type: ignore[index]
+                # 新档期未被旧修订顶掉：S-A 仍为 rev5 与原始吃水 16.0
+                live_slots = {s["slot_key"]: s for s in pub2["ingest"]["merged_live_slots"]}  # type: ignore[index]
+                self.assertEqual(live_slots["S-A"]["revision"], 5)
+                self.assertEqual(live_slots["S-A"]["draft_depth_m"], 16.0)
+
+                # 第三批：流式撤船 WITHDRAW S-A（足额修订），留下统一墓碑
+                batch3 = {
+                    "batch_id": "ENTRY-3",
+                    "events": [
+                        {"event_id": "EV-WD-A", "op": "WITHDRAW", "slot_key": "S-A", "revision": 5},
+                    ],
+                }
+                st, pub3 = _http_json(base_url, "/api/publish", method="POST", payload=batch3)
+                self.assertEqual(st, 200)
+                self.assertEqual(pub3["ingest"]["accepted_withdrawal_count"], 1)  # type: ignore[index]
+                self.assertEqual(pub3["ingest"]["withdrawn_tombstone_count"], 1)  # type: ignore[index]
+                self.assertEqual(pub3["ingest"]["streaming_tombstones_recorded"], 1)  # type: ignore[index]
+                self.assertEqual(pub3["epoch"]["tombstone_count"], 1)  # type: ignore[index]
+
+                # 统一墓碑登记：流式撤船与应急撤船同表可查
+                st, tombs = _http_json(base_url, "/api/tombstones")
+                self.assertEqual(st, 200)
+                stream_rows = [t for t in tombs["tombstones"] if str(t["reason"]).startswith("stream_withdraw:")]  # type: ignore[index]
+                self.assertEqual(len(stream_rows), 1)
+                self.assertEqual(stream_rows[0]["slot_key"], "S-A")
+                self.assertEqual(stream_rows[0]["vessel_imo"], "IMO9811001")
+
+                # 撤船后检索不可见（零僵尸泊位）
+                st, search_res = _http_json(
+                    base_url,
+                    "/api/search",
+                    method="POST",
+                    payload={"query_id": "POST-WD", "required_draft_m": 6.0, "min_cranes": 1, "top_k": 20},
+                )
+                self.assertEqual(st, 200)
+                hit_keys = {h["slot_key"] for h in search_res["hits"]}  # type: ignore[index]
+                self.assertNotIn("S-A", hit_keys)
+
+                # 应急撤船（定向 Q2）与流式撤船共用同一墓碑登记表
+                st, wd = _http_json(
+                    base_url,
+                    "/api/withdraw",
+                    method="POST",
+                    payload={"storm_notice_id": "ENTRY-GUST-Q2", "quay_codes": ["Q2"]},
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(wd["tombstones_recorded"], 1)
+
+                st, tombs2 = _http_json(base_url, "/api/tombstones")
+                reasons = sorted(str(t["reason"]) for t in tombs2["tombstones"])  # type: ignore[index]
+                self.assertEqual(len(reasons), 2)
+                self.assertTrue(any(r.startswith("stream_withdraw:") for r in reasons))
+                self.assertTrue(any(r.startswith("targeted_withdraw:") for r in reasons))
+
+                # 重放对账：守恒通过、双占违例为 0、墓碑计数一致
+                st, ver = _http_json(base_url, "/api/verify", method="POST", payload={})
+                self.assertEqual(st, 200)
+                self.assertTrue(ver["passed"])
+                self.assertEqual(ver["conservation"]["tombstoned_slots"], 2)  # type: ignore[index]
+                self.assertEqual(ver["conservation"]["vessel_double_booking_count"], 0)  # type: ignore[index]
+
+                # 墓碑合并后零僵尸且审计依旧通过
+                st, cmp_res = _http_json(base_url, "/api/compact", method="POST", payload={})
+                self.assertEqual(st, 200)
+                self.assertEqual(cmp_res["purged_tombstone_slots"], 2)
+                self.assertEqual(cmp_res["ghost_berths_remaining"], 0)
+                st, ver2 = _http_json(base_url, "/api/verify", method="POST", payload={})
+                self.assertTrue(ver2["passed"])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=3)
+
+    def test_cli_publish_entry_blocks_stale_revision_and_records_streaming_tombstone(self) -> None:
+        """CLI 现入口：旧修订发布被隔离且新吃水不丢，流式撤船墓碑入统一登记表。"""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = str(Path(tmp_dir) / "cli_entry.db")
+            batch1_path = Path(tmp_dir) / "batch1.json"
+            batch2_path = Path(tmp_dir) / "batch2.json"
+            batch3_path = Path(tmp_dir) / "batch3.json"
+            batch1_path.write_text(
+                json.dumps({
+                    "batch_id": "CLI-ENTRY-1",
+                    "events": [{
+                        "event_id": "EV-CA5", "op": "UPSERT", "slot_key": "S-CA",
+                        "quay_code": "Q1", "berth_no": "B01", "vessel_imo": "IMO9811001",
+                        "voyage_code": "V-CA", "start_ts": "2026-12-04T00:00:00Z",
+                        "end_ts": "2026-12-04T08:00:00Z", "draft_depth_m": 16.0,
+                        "crane_count": 6, "reefer_plugs": 300, "cargo_tags": ["reefer"],
+                        "revision": 5,
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            batch2_path.write_text(
+                json.dumps({
+                    "batch_id": "CLI-ENTRY-2",
+                    "events": [{
+                        "event_id": "EV-CA3", "op": "UPSERT", "slot_key": "S-CA",
+                        "quay_code": "Q1", "berth_no": "B01", "vessel_imo": "IMO9811001",
+                        "voyage_code": "V-CA", "start_ts": "2026-12-04T02:00:00Z",
+                        "end_ts": "2026-12-04T10:00:00Z", "draft_depth_m": 11.0,
+                        "crane_count": 4, "reefer_plugs": 100, "cargo_tags": ["reefer"],
+                        "revision": 3,
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            batch3_path.write_text(
+                json.dumps({
+                    "batch_id": "CLI-ENTRY-3",
+                    "events": [
+                        {"event_id": "EV-CA-WD", "op": "WITHDRAW", "slot_key": "S-CA", "revision": 5},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+
+            outputs: list[dict[str, object]] = []
+            for argv in (
+                ["--db", db, "publish", "--input", str(batch1_path)],
+                ["--db", db, "publish", "--input", str(batch2_path)],
+                ["--db", db, "publish", "--input", str(batch3_path)],
+                ["--db", db, "verify"],
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli_main(argv)
+                self.assertEqual(rc, 0)
+                outputs.append(json.loads(buf.getvalue()))
+
+            stale_codes = [q["code"] for q in outputs[1]["ingest"]["quarantined"]]  # type: ignore[index]
+            self.assertEqual(stale_codes, ["STALE_REVISION"])
+            self.assertEqual(outputs[1]["epoch"]["slot_count"], 1)  # type: ignore[index]
+            self.assertEqual(outputs[2]["ingest"]["streaming_tombstones_recorded"], 1)  # type: ignore[index]
+            self.assertEqual(outputs[2]["epoch"]["tombstone_count"], 1)  # type: ignore[index]
+            self.assertTrue(outputs[3]["passed"])
+
+            # 落库修订号未被晚到旧修订顶掉：活跃世代中 S-CA 墓碑保留 rev5 修订轨迹
+            store = QuayWalStore(db)
+            snap = QuayEpochCatalogService(store).load_active_snapshot()
+            self.assertEqual(len(snap.live_slots()), 0)
+            self.assertEqual(len(snap.tombstoned_slots()), 1)
+            self.assertEqual(snap.tombstoned_slots()[0].revision, 5)
+            self.assertEqual(snap.tombstoned_slots()[0].draft_depth_m, 16.0)
+
 
 if __name__ == "__main__":
     unittest.main()

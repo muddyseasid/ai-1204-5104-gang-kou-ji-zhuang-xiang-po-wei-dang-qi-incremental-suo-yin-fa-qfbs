@@ -234,6 +234,7 @@ CREATE TABLE IF NOT EXISTS berth_slot_records (
     reefer_plugs INTEGER NOT NULL,
     cargo_tags_json TEXT NOT NULL,
     is_tombstone INTEGER NOT NULL DEFAULT 0,
+    revision INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (epoch_id, slot_key),
     FOREIGN KEY (epoch_id) REFERENCES index_epochs(epoch_id) ON DELETE CASCADE
 );
@@ -325,6 +326,19 @@ class QuayWalStore:
     def initialize(self) -> None:
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            self._migrate_schema(conn)
+
+    @staticmethod
+    def _migrate_schema(conn: sqlite3.Connection) -> None:
+        """对存量数据库执行幂等列级迁移（CREATE TABLE IF NOT EXISTS 不会补列）。"""
+        slot_cols = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(berth_slot_records)").fetchall()
+        }
+        if "revision" not in slot_cols:
+            conn.execute(
+                "ALTER TABLE berth_slot_records ADD COLUMN revision INTEGER NOT NULL DEFAULT 0"
+            )
 
     def journal_mode(self) -> str:
         with self.connect() as conn:

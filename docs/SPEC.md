@@ -18,6 +18,7 @@
 | `reefer_plugs` | `int` | 可用冷箱插口数，位于 `[0, 2400]` |
 | `cargo_tags` | `list[string]` | 规范化小写货类与作业标签（排序去重） |
 | `is_tombstone` | `bool` | 撤船墓碑标记，`true` 表示已逻辑撤销、对检索不可见 |
+| `revision` | `int` | 该 `slot_key` 的现行修订号（非负整数，缺省 `0` 兼容无修订遗留事件）；仅 `revision` 不低于现行修订的更新允许覆盖 |
 
 ### 1.2 核心工程不变量
 
@@ -26,15 +27,18 @@
 3. **CAS 世代指针原子切换不变式**：`active_pointer.lock_version` 单调递增，任何携带过期 `expected_lock_version` 的发布、回滚、撤船或合并操作必须抛出 `EpochConflictError` 并回滚整个 SQLite WAL 事务。
 4. **拼批检索不变式**：`search_single(q)` 与 `search_batch([..., q, ...])` 对查询 `q` 返回的命中顺序、`fused_score` 与 `calibrated_prob` 逐位一致。
 5. **可泊窗口守恒与零僵尸泊位不变式**：活跃世代满足 `live_slots == metadata.slot_count == segment.doc_count == search_reachable_live` 且 `ghost_berth_count == 0`。
+6. **修订单调不变式**：同一 `slot_key` 仅接受 `revision` 不低于现行修订（存活或墓碑记录中的较大者）的 UPSERT/WITHDRAW；晚到的更旧修订在入库前隔离为 `STALE_REVISION`，不得顶掉新档期。
+7. **同船不双占不变式**：同一 `vessel_imo` 的任意两条存活档期在不同泊位的时间窗不得重叠，违例事件在入库前隔离为 `VESSEL_DOUBLE_BOOKED`；重放对账以 `vessel_double_booking_count == 0` 复核。
+8. **统一墓碑不变式**：流式撤船（增量 `WITHDRAW`）与应急撤船（封港回滚/定向撤船）均在世代内留下 `is_tombstone = true` 记录并写入同一 `tombstone_registry`，供下游墓碑合并与重放对账检索核验。
 
 ## 2. SQLite WAL 表结构
 
 - `index_epochs`：记录每个世代的 `epoch_id`、`version_tag`、`parent_epoch_id`、`status`（`ACTIVE` / `SUPERSEDED` / `ROLLED_BACK` / `RECLAIMED`）、`slot_count`、`tombstone_count`、`segment_digest`。
 - `active_pointer`：单行表（`singleton_id = 1`），记录 `active_epoch_id` 与 CAS 乐观锁 `lock_version`。
-- `berth_slot_records`：按 `(epoch_id, slot_key)` 存储各世代泊位档期及墓碑状态。
+- `berth_slot_records`：按 `(epoch_id, slot_key)` 存储各世代泊位档期、墓碑状态与现行修订号 `revision`。
 - `inverted_segment_blobs`：按 `epoch_id` 持久化倒排链 `posting_json` 与 BM25 语料统计 `stats_json`。
 - `withdrawal_vouchers`：持久化封港回滚与定向撤船凭证及其 `signature_sha256`。
-- `tombstone_registry`：跟踪待清理撤船墓碑及 `compacted` 合并状态。
+- `tombstone_registry`：统一跟踪流式撤船（`stream_withdraw:<batch_id>`）与应急撤船（`storm_rollback:*` / `targeted_withdraw:*`）墓碑及 `compacted` 合并状态。
 - `compaction_runs`：记录每次墓碑清零合并与过期旧段回收流水。
 - `audit_replays`：记录每次全量重放对账结论、守恒差值与僵尸泊位计数。
 

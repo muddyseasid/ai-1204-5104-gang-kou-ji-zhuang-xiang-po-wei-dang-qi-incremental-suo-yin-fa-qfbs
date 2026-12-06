@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from typing import Iterable
 
 from berth_slot_index.core.quay_wal_store import (
     QuayWalStore,
@@ -104,6 +105,43 @@ def _persist_voucher_and_tombstones(
                 """,
                 tombstone_rows,
             )
+
+
+def persist_streaming_tombstones(
+    store: QuayWalStore,
+    epoch_id: int,
+    tombstone_slots: Iterable[BerthSlotSpec],
+    batch_id: str,
+) -> int:
+    """将流式撤船（增量 WITHDRAW）产生的墓碑写入统一 tombstone_registry（TRAP-59）。
+
+    与应急撤船（封港回滚/定向撤船）共用同一登记表与行格式，
+    使下游墓碑合并（M6）与重放对账（M7）无需区分撤船来源即可检索核验。
+    """
+    rows = [
+        (
+            f"TB-{epoch_id}-{slot.slot_key}",
+            epoch_id,
+            slot.slot_key,
+            slot.vessel_imo,
+            f"stream_withdraw:{batch_id}",
+            utc_now_iso(),
+        )
+        for slot in tombstone_slots
+        if slot.is_tombstone
+    ]
+    if not rows:
+        return 0
+    with store.write_transaction() as conn:
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO tombstone_registry (
+                tombstone_id, epoch_id, slot_key, vessel_imo, reason, compacted, marked_utc
+            ) VALUES (?, ?, ?, ?, ?, 0, ?)
+            """,
+            rows,
+        )
+    return len(rows)
 
 
 def execute_storm_rollback(

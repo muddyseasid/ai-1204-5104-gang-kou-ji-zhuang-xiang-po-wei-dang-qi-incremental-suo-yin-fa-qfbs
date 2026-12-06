@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Iterable
+
 from berth_slot_index.core.quay_wal_store import (
     QuayWalStore,
     TerminalIndexConfig,
@@ -9,6 +11,7 @@ from berth_slot_index.core.quay_wal_store import (
 )
 from berth_slot_index.draft_inverted_seg.service import DraftInvertedSegService
 from berth_slot_index.quay_epoch_catalog.service import QuayEpochCatalogService
+from berth_slot_index.vessel_delta_ingest.contracts import BerthSlotSpec
 from .contracts import (
     StormRollbackRequest,
     VesselWithdrawalRequest,
@@ -19,6 +22,7 @@ from .withdraw_coordinator import (
     execute_storm_rollback,
     execute_targeted_withdrawal,
     fetch_all_vouchers,
+    persist_streaming_tombstones,
     verify_voucher_integrity,
 )
 
@@ -59,3 +63,17 @@ class StormWithdrawMgrService:
 
     def verify_voucher(self, voucher: WithdrawalVoucher) -> bool:
         return verify_voucher_integrity(voucher, self.config.voucher_signing_salt)
+
+    def record_streaming_tombstones(
+        self,
+        epoch_id: int,
+        tombstones: Iterable[BerthSlotSpec],
+        batch_id: str,
+    ) -> int:
+        """登记流式撤船墓碑到统一 tombstone_registry（与应急撤船同表同格式，TRAP-59）。"""
+        return persist_streaming_tombstones(
+            store=self.store,
+            epoch_id=epoch_id,
+            tombstone_slots=tombstones,
+            batch_id=batch_id,
+        )

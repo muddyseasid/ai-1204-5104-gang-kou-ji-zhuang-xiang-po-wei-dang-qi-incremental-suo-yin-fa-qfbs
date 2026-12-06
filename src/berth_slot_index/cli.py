@@ -59,24 +59,38 @@ def _publish_file_into_catalog(
     ingest = VesselDeltaIngestService(config)
     seg_svc = DraftInvertedSegService(config)
     catalog = QuayEpochCatalogService(store)
+    withdraw_svc = StormWithdrawMgrService(store=store, catalog=catalog, config=config)
 
     try:
         active_snap = catalog.load_active_snapshot()
         existing_live = active_snap.live_slots()
+        existing_tombstones = active_snap.tombstoned_slots()
     except EpochNotFoundError:
         existing_live = ()
+        existing_tombstones = ()
 
-    batch = ingest.ingest_json_file(input_path, existing_live_slots=existing_live)
-    seg_report = seg_svc.build_segment(batch.merged_live_slots)
+    batch = ingest.ingest_json_file(
+        input_path,
+        existing_live_slots=existing_live,
+        existing_tombstoned_slots=existing_tombstones,
+    )
+    merged_slots = batch.merged_slots()
+    seg_report = seg_svc.build_segment(merged_slots)
     ptr = catalog.get_active_pointer()
     next_ver = (ptr.lock_version + 1) if ptr else 1
     tag = version_tag or f"{batch.batch_id}-v{next_ver}"
     meta, new_ptr = catalog.publish_epoch(
         version_tag=tag,
-        slots=batch.merged_live_slots,
+        slots=merged_slots,
         segment=seg_report.snapshot,
         expected_lock_version=expected_lock_version,
         note=note or f"published from {input_path.name}",
+    )
+    # 流式撤船与应急撤船共用统一墓碑登记，供下游合并与重放核验检索（TRAP-59）
+    streaming_tombstones_recorded = withdraw_svc.record_streaming_tombstones(
+        epoch_id=meta.epoch_id,
+        tombstones=batch.withdrawn_tombstones,
+        batch_id=batch.batch_id,
     )
     return {
         "epoch": meta.to_dict(),
@@ -88,6 +102,9 @@ def _publish_file_into_catalog(
             "duplicate_count": len(batch.duplicate_event_ids),
             "quarantined_count": len(batch.quarantined),
             "quarantined": [q.to_dict() for q in batch.quarantined],
+            "merged_tombstone_count": len(batch.merged_tombstones),
+            "withdrawn_tombstone_count": len(batch.withdrawn_tombstones),
+            "streaming_tombstones_recorded": streaming_tombstones_recorded,
         },
         "segment": seg_report.to_dict(),
     }

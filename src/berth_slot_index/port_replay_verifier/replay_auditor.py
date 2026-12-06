@@ -47,6 +47,32 @@ def _count_berth_overlap_violations(
     return violations
 
 
+def _count_vessel_double_booking_violations(
+    live_slots: tuple[object, ...],
+    allow_exact_adjacency: bool,
+) -> int:
+    """同船（vessel_imo）在重叠时段跨泊位双占的违例计数（TRAP-58 下游核验）。"""
+    by_vessel: dict[str, list[tuple[object, object, str]]] = defaultdict(list)
+    for slot in live_slots:
+        start_dt = parse_utc_timestamp(slot.start_ts_utc)  # type: ignore[attr-defined]
+        end_dt = parse_utc_timestamp(slot.end_ts_utc)  # type: ignore[attr-defined]
+        by_vessel[slot.vessel_imo].append((start_dt, end_dt, slot.slot_key))  # type: ignore[attr-defined]
+
+    violations = 0
+    for intervals in by_vessel.values():
+        ordered = sorted(intervals, key=lambda item: (item[0], item[1], item[2]))
+        for idx in range(len(ordered) - 1):
+            _, prev_end, _ = ordered[idx]
+            next_start, _, _ = ordered[idx + 1]
+            if allow_exact_adjacency:
+                if next_start < prev_end:
+                    violations += 1
+            else:
+                if next_start <= prev_end:
+                    violations += 1
+    return violations
+
+
 def execute_full_replay_audit(
     store: QuayWalStore,
     catalog: QuayEpochCatalogService,
@@ -104,10 +130,15 @@ def execute_full_replay_audit(
         live_slots,
         allow_exact_adjacency=config.allow_exact_adjacency,
     )
+    vessel_double_bookings = _count_vessel_double_booking_violations(
+        live_slots,
+        allow_exact_adjacency=config.allow_exact_adjacency,
+    )
     conservation_ok = (
         conservation_delta == 0
         and ghost_berth_count == 0
         and overlap_violations == 0
+        and vessel_double_bookings == 0
     )
     conservation = ConservationCheck(
         epoch_id=snapshot.metadata.epoch_id,
@@ -121,6 +152,7 @@ def execute_full_replay_audit(
         conservation_delta=conservation_delta,
         ghost_berth_count=ghost_berth_count,
         overlap_violation_count=overlap_violations,
+        vessel_double_booking_count=vessel_double_bookings,
         passed=conservation_ok,
     )
 
@@ -149,6 +181,8 @@ def execute_full_replay_audit(
         anomalies.append(f"ghost berths detected={ghost_berth_count}")
     if overlap_violations > 0:
         anomalies.append(f"berth window overlap violations={overlap_violations}")
+    if vessel_double_bookings > 0:
+        anomalies.append(f"vessel double-booking violations={vessel_double_bookings}")
     if not all_vouchers_valid:
         bad_ids = [item.voucher_id for item in voucher_items if not item.signature_valid]
         anomalies.append(f"invalid voucher signatures: {', '.join(bad_ids)}")

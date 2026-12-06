@@ -12,7 +12,7 @@ from .delta_validator import half_open_windows_overlap, parse_and_validate_event
 
 
 class VesselDeltaIngestService:
-    """对外提供船舶档期增量流解析、去重隔离与同泊位时间窗校验。"""
+    """对外提供船舶档期增量流解析、去重隔离、修订守卫与同泊位/同船时间窗校验。"""
 
     def __init__(self, config: TerminalIndexConfig | None = None) -> None:
         self.config = config or load_terminal_config()
@@ -29,18 +29,21 @@ class VesselDeltaIngestService:
         batch_id: str,
         raw_events: Iterable[Any],
         existing_live_slots: Iterable[BerthSlotSpec] = (),
+        existing_tombstoned_slots: Iterable[BerthSlotSpec] = (),
     ) -> DeltaBatchResult:
         return reconcile_delta_batch(
             batch_id=batch_id,
             raw_events=raw_events,
             existing_live_slots=existing_live_slots,
             config=self.config,
+            existing_tombstoned_slots=existing_tombstoned_slots,
         )
 
     def ingest_payload(
         self,
         payload: dict[str, Any],
         existing_live_slots: Iterable[BerthSlotSpec] = (),
+        existing_tombstoned_slots: Iterable[BerthSlotSpec] = (),
     ) -> DeltaBatchResult:
         if not isinstance(payload, dict):
             raise ValueError("delta payload must be a JSON object")
@@ -52,20 +55,42 @@ class VesselDeltaIngestService:
             batch_id=batch_id,
             raw_events=raw_events,
             existing_live_slots=existing_live_slots,
+            existing_tombstoned_slots=existing_tombstoned_slots,
         )
 
     def ingest_json_file(
         self,
         file_path: str | Path,
         existing_live_slots: Iterable[BerthSlotSpec] = (),
+        existing_tombstoned_slots: Iterable[BerthSlotSpec] = (),
     ) -> DeltaBatchResult:
         raw = json.loads(Path(file_path).read_text(encoding="utf-8"))
-        return self.ingest_payload(raw, existing_live_slots=existing_live_slots)
+        return self.ingest_payload(
+            raw,
+            existing_live_slots=existing_live_slots,
+            existing_tombstoned_slots=existing_tombstoned_slots,
+        )
 
     def check_overlap(self, slot_a: BerthSlotSpec, slot_b: BerthSlotSpec) -> bool:
         from berth_slot_index.core.quay_wal_store import parse_utc_timestamp
 
         if slot_a.berth_uid() != slot_b.berth_uid():
+            return False
+        return half_open_windows_overlap(
+            parse_utc_timestamp(slot_a.start_ts_utc),
+            parse_utc_timestamp(slot_a.end_ts_utc),
+            parse_utc_timestamp(slot_b.start_ts_utc),
+            parse_utc_timestamp(slot_b.end_ts_utc),
+            allow_exact_adjacency=self.config.allow_exact_adjacency,
+        )
+
+    def check_vessel_double_booking(self, slot_a: BerthSlotSpec, slot_b: BerthSlotSpec) -> bool:
+        """同船（vessel_imo）在重叠时段跨泊位双占判定（TRAP-58）。"""
+        from berth_slot_index.core.quay_wal_store import parse_utc_timestamp
+
+        if slot_a.slot_key == slot_b.slot_key:
+            return False
+        if slot_a.vessel_imo != slot_b.vessel_imo:
             return False
         return half_open_windows_overlap(
             parse_utc_timestamp(slot_a.start_ts_utc),

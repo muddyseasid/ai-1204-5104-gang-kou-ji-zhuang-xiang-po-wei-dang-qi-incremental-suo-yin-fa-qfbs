@@ -34,6 +34,7 @@ def _row_to_metadata(row: sqlite3.Row) -> EpochMetadata:
 
 def _row_to_slot(row: sqlite3.Row) -> BerthSlotSpec:
     tags = tuple(json.loads(str(row["cargo_tags_json"])))
+    row_keys = set(row.keys())
     return BerthSlotSpec(
         slot_key=str(row["slot_key"]),
         quay_code=str(row["quay_code"]),
@@ -47,6 +48,7 @@ def _row_to_slot(row: sqlite3.Row) -> BerthSlotSpec:
         reefer_plugs=int(row["reefer_plugs"]),
         cargo_tags=tags,
         is_tombstone=bool(int(row["is_tombstone"])),
+        revision=int(row["revision"]) if "revision" in row_keys else 0,
     )
 
 
@@ -137,8 +139,8 @@ def publish_epoch_cas(
             INSERT INTO berth_slot_records (
                 epoch_id, slot_key, quay_code, berth_no, vessel_imo, voyage_code,
                 start_ts_utc, end_ts_utc, draft_depth_m, crane_count, reefer_plugs,
-                cargo_tags_json, is_tombstone
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                cargo_tags_json, is_tombstone, revision
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -155,6 +157,7 @@ def publish_epoch_cas(
                     slot.reefer_plugs,
                     json.dumps(list(slot.cargo_tags), ensure_ascii=False),
                     1 if slot.is_tombstone else 0,
+                    slot.revision,
                 )
                 for slot in slot_list
             ],

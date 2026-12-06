@@ -21,6 +21,7 @@ class ConservationCheck:
     conservation_delta: int
     ghost_berth_count: int
     overlap_violation_count: int
+    vessel_double_booking_count: int
     passed: bool
 
     def to_dict(self) -> dict[str, Any]:
@@ -36,6 +37,7 @@ class ConservationCheck:
             "conservation_delta": self.conservation_delta,
             "ghost_berth_count": self.ghost_berth_count,
             "overlap_violation_count": self.overlap_violation_count,
+            "vessel_double_booking_count": self.vessel_double_booking_count,
             "passed": self.passed,
         }
 

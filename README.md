@@ -10,7 +10,7 @@
 
 | 编号 | 子包 | 职责 |
 | :--- | :--- | :--- |
-| M1 | `vessel_delta_ingest` | 船舶靠泊增量事件解析、半开时间窗 `[start, end)` 边界校验、重叠冲突检测与脏数据隔离 |
+| M1 | `vessel_delta_ingest` | 船舶靠泊增量事件解析、半开时间窗 `[start, end)` 边界校验、修订守卫（晚到旧修订隔离）、同船跨泊位双占拦截、流式撤船墓碑折叠与脏数据隔离 |
 | M2 | `draft_inverted_seg` | 水深梯级/岸桥/冷箱/货类标签/小时桶倒排索引段构建与顺序无关 SHA-256 摘要计算 |
 | M3 | `quay_epoch_catalog` | SQLite WAL 不可变世代快照持久化、CAS 乐观锁活跃指针推进与历史世代回退 |
 | M4 | `berth_search_exec` | 数值稳定 BM25+水深适配多特征秩融合检索、单条/批量拼批不变性与空命中保护 |
@@ -20,7 +20,7 @@
 
 核心状态流转路径：
 
-`quay_epoch_catalog` 在 SQLite WAL 事务中推进或回滚活跃世代指针 → `draft_inverted_seg` 与 `tombstone_compactor` 生成与该世代绑定的倒排段并清理撤船墓碑 → `storm_withdraw_mgr` 在封港告警时执行原子回滚并签发防篡改凭证 → `berth_search_exec` 仅读取当前活跃世代执行可泊窗口检索（零僵尸泊位） → `port_replay_verifier` 重算倒排段摘要、核对窗口守恒并原子写入 JSON 审计证据。
+`vessel_delta_ingest` 在入库前完成去重、修订守卫（晚到旧修订不得顶掉新档期）与同船跨泊位双占拦截，流式撤船折叠为墓碑记录 → `quay_epoch_catalog` 在 SQLite WAL 事务中推进或回滚活跃世代指针 → `draft_inverted_seg` 与 `tombstone_compactor` 生成与该世代绑定的倒排段并清理撤船墓碑 → `storm_withdraw_mgr` 在封港告警时执行原子回滚并签发防篡改凭证（流式与应急撤船共用同一 `tombstone_registry` 墓碑登记） → `berth_search_exec` 仅读取当前活跃世代执行可泊窗口检索（零僵尸泊位） → `port_replay_verifier` 重算倒排段摘要、核对窗口守恒与同船双占违例并原子写入 JSON 审计证据。
 
 ## 快速开始
 

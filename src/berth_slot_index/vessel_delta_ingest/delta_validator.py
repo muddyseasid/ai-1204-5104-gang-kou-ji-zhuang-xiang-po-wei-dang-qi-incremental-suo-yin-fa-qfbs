@@ -1,9 +1,10 @@
-"""M1 校验引擎：半开时间窗 [start, end) 重叠判定、物理界限校验与脏数据幂等隔离。"""
+"""M1 校验引擎：半开时间窗 [start, end) 重叠判定、物理界限校验、修订守卫与脏数据幂等隔离。"""
 
 from __future__ import annotations
 
 import math
 import re
+from dataclasses import replace
 from datetime import datetime
 from typing import Any, Iterable
 
@@ -72,6 +73,16 @@ def _coerce_int(raw: Any, field_name: str) -> int:
         raise ValueError(f"{field_name} is not an integer: {raw!r}") from exc
 
 
+def _coerce_revision(raw: Any) -> int:
+    """解析事件修订号：缺省为 0（遗留无修订事件），显式给出时必须为非负整数（TRAP-57）。"""
+    if raw is None:
+        return 0
+    revision = _coerce_int(raw, "revision")
+    if revision < 0:
+        raise ValueError(f"revision must be a non-negative integer, got {raw!r}")
+    return revision
+
+
 def parse_and_validate_event(
     raw_event: Any,
     config: TerminalIndexConfig,
@@ -115,6 +126,17 @@ def parse_and_validate_event(
             raw_snippet=snippet,
         )
 
+    try:
+        revision = _coerce_revision(raw_event.get("revision"))
+    except ValueError as exc:
+        return None, QuarantinedEvent(
+            event_id=event_id,
+            slot_key=slot_key,
+            code="INVALID_REVISION",
+            reason=str(exc),
+            raw_snippet=snippet,
+        )
+
     if op == "WITHDRAW":
         quay = str(raw_event.get("quay_code") or "").strip().upper()
         berth = str(raw_event.get("berth_no") or "").strip().upper()
@@ -133,8 +155,9 @@ def parse_and_validate_event(
             reefer_plugs=0,
             cargo_tags=(),
             is_tombstone=True,
+            revision=revision,
         )
-        fp = sha256_canonical({"op": "WITHDRAW", "slot_key": slot_key})
+        fp = sha256_canonical({"op": "WITHDRAW", "slot_key": slot_key, "revision": revision})
         return VesselDeltaEvent(event_id=event_id, op="WITHDRAW", slot=placeholder, fingerprint=fp), None
 
     quay_code = str(raw_event.get("quay_code") or "").strip().upper()
@@ -248,6 +271,7 @@ def parse_and_validate_event(
         reefer_plugs=reefer,
         cargo_tags=tags,
         is_tombstone=False,
+        revision=revision,
     )
     fingerprint = sha256_canonical({"op": "UPSERT", "slot": slot.to_dict()})
     return VesselDeltaEvent(event_id=event_id, op="UPSERT", slot=slot, fingerprint=fingerprint), None
@@ -258,13 +282,29 @@ def reconcile_delta_batch(
     raw_events: Iterable[Any],
     existing_live_slots: Iterable[BerthSlotSpec],
     config: TerminalIndexConfig,
+    existing_tombstoned_slots: Iterable[BerthSlotSpec] = (),
 ) -> DeltaBatchResult:
-    """对增量批次执行去重、边界校验、撤单移除与同泊位时间窗冲突检测。"""
+    """对增量批次执行去重、修订守卫、撤单墓碑折叠与泊位窗/同船双占冲突检测。
+
+    守卫顺序（任一失败即隔离，绝不污染主批次）：
+    1. 规范指纹幂等去重（TRAP-25）；
+    2. 修订守卫：事件 revision 低于该 slot_key 现行修订（存活或墓碑记录）时，
+       隔离为 STALE_REVISION，晚到旧修订不得顶掉新档期（TRAP-57）；
+    3. 同泊位半开窗重叠检测（TRAP-23，BERTH_WINDOW_OVERLAP）；
+    4. 同船跨泊位重叠双占检测（TRAP-58，VESSEL_DOUBLE_BOOKED）；
+    5. WITHDRAW 命中存活档期时折叠为墓碑记录并结转至合并结果（TRAP-59）。
+    """
     live_by_key: dict[str, BerthSlotSpec] = {
         slot.slot_key: slot
         for slot in existing_live_slots
         if not slot.is_tombstone
     }
+    tombstone_by_key: dict[str, BerthSlotSpec] = {
+        slot.slot_key: slot
+        for slot in existing_tombstoned_slots
+        if slot.is_tombstone and slot.slot_key not in live_by_key
+    }
+    withdrawn_this_batch: dict[str, BerthSlotSpec] = {}
     seen_fingerprints: set[str] = {
         sha256_canonical({"op": "UPSERT", "slot": slot.to_dict()})
         for slot in live_by_key.values()
@@ -274,6 +314,30 @@ def reconcile_delta_batch(
     accepted_withdrawals: list[str] = []
     duplicate_ids: list[str] = []
     quarantined: list[QuarantinedEvent] = []
+
+    def _current_revision(slot_key: str) -> int:
+        live = live_by_key.get(slot_key)
+        tomb = tombstone_by_key.get(slot_key)
+        return max(
+            live.revision if live is not None else -1,
+            tomb.revision if tomb is not None else -1,
+        )
+
+    def _stale_quarantine(parsed: VesselDeltaEvent, current_rev: int) -> QuarantinedEvent:
+        return QuarantinedEvent(
+            event_id=parsed.event_id,
+            slot_key=parsed.slot.slot_key,
+            code="STALE_REVISION",
+            reason=(
+                f"event revision {parsed.slot.revision} is older than current revision "
+                f"{current_rev} for slot {parsed.slot.slot_key!r}; late stale update rejected"
+            ),
+            raw_snippet={
+                "slot_key": parsed.slot.slot_key,
+                "event_revision": parsed.slot.revision,
+                "current_revision": current_rev,
+            },
+        )
 
     for raw_event in raw_events:
         parsed, bad = parse_and_validate_event(raw_event, config)
@@ -286,12 +350,15 @@ def reconcile_delta_batch(
             duplicate_ids.append(parsed.event_id)
             continue
 
+        current_rev = _current_revision(parsed.slot.slot_key)
+        if parsed.slot.revision < current_rev:
+            quarantined.append(_stale_quarantine(parsed, current_rev))
+            continue
+
         if parsed.op == "WITHDRAW":
             seen_fingerprints.add(parsed.fingerprint)
-            if parsed.slot.slot_key in live_by_key:
-                del live_by_key[parsed.slot.slot_key]
-                accepted_withdrawals.append(parsed.slot.slot_key)
-            else:
+            existing = live_by_key.get(parsed.slot.slot_key)
+            if existing is None:
                 quarantined.append(
                     QuarantinedEvent(
                         event_id=parsed.event_id,
@@ -301,6 +368,16 @@ def reconcile_delta_batch(
                         raw_snippet={"slot_key": parsed.slot.slot_key},
                     )
                 )
+                continue
+            tombstone = replace(
+                existing,
+                is_tombstone=True,
+                revision=max(existing.revision, parsed.slot.revision),
+            )
+            del live_by_key[parsed.slot.slot_key]
+            tombstone_by_key[parsed.slot.slot_key] = tombstone
+            withdrawn_this_batch[parsed.slot.slot_key] = tombstone
+            accepted_withdrawals.append(parsed.slot.slot_key)
             continue
 
         cand = parsed.slot
@@ -308,22 +385,26 @@ def reconcile_delta_batch(
         cand_end = parse_utc_timestamp(cand.end_ts_utc)
 
         conflict_slot: BerthSlotSpec | None = None
+        vessel_conflict_slot: BerthSlotSpec | None = None
         for other_key, other in live_by_key.items():
             if other_key == cand.slot_key:
                 continue
-            if other.berth_uid() != cand.berth_uid():
-                continue
             other_start = parse_utc_timestamp(other.start_ts_utc)
             other_end = parse_utc_timestamp(other.end_ts_utc)
-            if half_open_windows_overlap(
+            overlapped = half_open_windows_overlap(
                 cand_start,
                 cand_end,
                 other_start,
                 other_end,
                 allow_exact_adjacency=config.allow_exact_adjacency,
-            ):
+            )
+            if not overlapped:
+                continue
+            if other.berth_uid() == cand.berth_uid():
                 conflict_slot = other
                 break
+            if vessel_conflict_slot is None and other.vessel_imo == cand.vessel_imo:
+                vessel_conflict_slot = other
 
         if conflict_slot is not None:
             quarantined.append(
@@ -343,13 +424,50 @@ def reconcile_delta_batch(
             )
             continue
 
+        if vessel_conflict_slot is not None:
+            quarantined.append(
+                QuarantinedEvent(
+                    event_id=parsed.event_id,
+                    slot_key=cand.slot_key,
+                    code="VESSEL_DOUBLE_BOOKED",
+                    reason=(
+                        f"vessel {cand.vessel_imo} window [{cand.start_ts_utc}, {cand.end_ts_utc}) at "
+                        f"{cand.berth_uid()} double-books overlapping window "
+                        f"[{vessel_conflict_slot.start_ts_utc}, {vessel_conflict_slot.end_ts_utc}) "
+                        f"at {vessel_conflict_slot.berth_uid()} ({vessel_conflict_slot.slot_key})"
+                    ),
+                    raw_snippet={
+                        "vessel_imo": cand.vessel_imo,
+                        "berth": cand.berth_uid(),
+                        "conflict_with": vessel_conflict_slot.slot_key,
+                        "conflict_berth": vessel_conflict_slot.berth_uid(),
+                    },
+                )
+            )
+            continue
+
         seen_fingerprints.add(parsed.fingerprint)
+        # 同批复活：先前撤掉的 slot_key 被更高修订的 UPSERT 重新排期，丢弃待定墓碑
+        tombstone_by_key.pop(cand.slot_key, None)
+        withdrawn_this_batch.pop(cand.slot_key, None)
         live_by_key[cand.slot_key] = cand
         accepted_upserts.append(cand)
 
     merged_sorted = tuple(
         sorted(
             live_by_key.values(),
+            key=lambda s: (s.quay_code, s.berth_no, s.start_ts_utc, s.slot_key),
+        )
+    )
+    merged_tombstones = tuple(
+        sorted(
+            tombstone_by_key.values(),
+            key=lambda s: (s.quay_code, s.berth_no, s.start_ts_utc, s.slot_key),
+        )
+    )
+    withdrawn_sorted = tuple(
+        sorted(
+            withdrawn_this_batch.values(),
             key=lambda s: (s.quay_code, s.berth_no, s.start_ts_utc, s.slot_key),
         )
     )
@@ -360,4 +478,6 @@ def reconcile_delta_batch(
         duplicate_event_ids=tuple(duplicate_ids),
         quarantined=tuple(quarantined),
         merged_live_slots=merged_sorted,
+        merged_tombstones=merged_tombstones,
+        withdrawn_tombstones=withdrawn_sorted,
     )

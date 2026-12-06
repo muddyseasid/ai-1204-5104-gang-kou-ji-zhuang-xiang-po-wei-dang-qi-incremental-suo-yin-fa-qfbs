@@ -183,28 +183,44 @@ class BerthSlotRequestHandler(BaseHTTPRequestHandler):
             body = self._read_json_body()
             if path == "/api/publish":
                 try:
-                    existing = rt.catalog.load_active_snapshot().live_slots()
+                    active_snap = rt.catalog.load_active_snapshot()
+                    existing = active_snap.live_slots()
+                    existing_tombstones = active_snap.tombstoned_slots()
                 except EpochNotFoundError:
                     existing = ()
-                batch = rt.ingest.ingest_payload(body, existing_live_slots=existing)
-                seg_report = rt.seg_svc.build_segment(batch.merged_live_slots)
+                    existing_tombstones = ()
+                batch = rt.ingest.ingest_payload(
+                    body,
+                    existing_live_slots=existing,
+                    existing_tombstoned_slots=existing_tombstones,
+                )
+                merged_slots = batch.merged_slots()
+                seg_report = rt.seg_svc.build_segment(merged_slots)
                 ptr = rt.catalog.get_active_pointer()
                 next_seq = (ptr.lock_version + 1) if ptr else 1
                 ver_tag = str(body.get("version_tag") or f"{batch.batch_id}-v{next_seq}")
                 exp_lock = body.get("expected_lock_version")
                 meta, new_ptr = rt.catalog.publish_epoch(
                     version_tag=ver_tag,
-                    slots=batch.merged_live_slots,
+                    slots=merged_slots,
                     segment=seg_report.snapshot,
                     expected_lock_version=(int(exp_lock) if exp_lock is not None else None),
                     note=str(body.get("note") or f"api publish {batch.batch_id}"),
                 )
+                # 流式撤船墓碑与应急撤船统一登记，供下游倒排管线检索核验（TRAP-59）
+                streaming_recorded = rt.withdraw.record_streaming_tombstones(
+                    epoch_id=meta.epoch_id,
+                    tombstones=batch.withdrawn_tombstones,
+                    batch_id=batch.batch_id,
+                )
+                ingest_summary = batch.to_dict()
+                ingest_summary["streaming_tombstones_recorded"] = streaming_recorded
                 self._send_json(
                     HTTPStatus.OK,
                     {
                         "epoch": meta.to_dict(),
                         "pointer": new_ptr.to_dict(),
-                        "ingest": batch.to_dict(),
+                        "ingest": ingest_summary,
                         "segment": seg_report.to_dict(),
                     },
                 )
